@@ -159,9 +159,10 @@ class Base(object):
         """
         return None
 
-    def set_album_from_folder(self):
+    def set_album_from_folder(self, directory=None):
         """Set the album attribute based on the leaf folder name
 
+        :param directory: Source directory when working on a copy
         :returns: bool
         """
         metadata = self.get_metadata()
@@ -170,7 +171,9 @@ class Base(object):
         if(not isinstance(metadata, dict) or metadata['album'] is not None):
             return False
 
-        folder = os.path.basename(metadata['directory_path'])
+        if directory is None:
+            directory = metadata['directory_path']
+        folder = os.path.basename(directory)
         # If folder is empty we skip
         if(len(folder) == 0):
             return False

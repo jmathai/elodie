@@ -41,8 +41,7 @@ def import_file(_file, destination, album_from_folder, trash, allow_duplicates, 
     _file = _decode(_file)
     destination = _decode(destination)
 
-    """Set file metadata and move it to destination.
-    """
+    """Copy a file to the destination with the requested metadata."""
     if not os.path.exists(_file):
         log.warn('Could not find %s' % _file)
         log.all('{"source":"%s", "error_msg":"Could not find %s"}' %
@@ -61,17 +60,18 @@ def import_file(_file, destination, album_from_folder, trash, allow_duplicates, 
         log.all('{"source":"%s", "error_msg":"Not a supported file"}' % _file)
         return
 
-    if album_from_folder:
-        media.set_album_from_folder()
+    def update_metadata(staged_media):
+        if album_from_folder:
+            staged_media.set_album_from_folder(os.path.dirname(_file))
+        if location:
+            update_location(staged_media, _file, location)
+        if time:
+            update_time(staged_media, _file, time)
 
-    # Apply location and time updates if provided
-    if location:
-        update_location(media, _file, location)
-    if time:
-        update_time(media, _file, time)
-
-    dest_path = FILESYSTEM.process_file(_file, destination,
-        media, allowDuplicate=allow_duplicates, move=False)
+    dest_path = FILESYSTEM.process_file(
+        _file, destination, media, allowDuplicate=allow_duplicates,
+        update_metadata=update_metadata if album_from_folder or location or time else None,
+    )
     if dest_path:
         log.all('%s -> %s' % (_file, dest_path))
     if trash:
