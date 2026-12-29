@@ -9,6 +9,8 @@ from builtins import object
 import os
 import re
 import shutil
+import stat
+import tempfile
 import time
 from send2trash import send2trash
 
@@ -542,7 +544,7 @@ class FileSystem(object):
         if('allowDuplicate' in kwargs):
             allow_duplicate = kwargs['allowDuplicate']
 
-        stat_info_original = os.stat(_file)
+        source_stat = os.stat(_file)
         metadata = media.get_metadata()
 
         if(not media.is_valid()):
@@ -562,63 +564,25 @@ class FileSystem(object):
             log.warn('At least one plugin pre-run failed for %s' % _file)
             return
 
-        directory_name = self.get_folder_path(metadata)
-        dest_directory = os.path.join(destination, directory_name)
-        file_name = self.get_file_name(metadata)
-        dest_path = os.path.join(dest_directory, file_name)        
-
-        media.set_original_name()
-
-        # If source and destination are identical then
-        #  we should not write the file. gh-210
-        if(_file == dest_path):
-            print('Final source and destination path should not be identical')
-            return
-
-        self.create_directory(dest_directory)
-
-        # exiftool renames the original file by appending '_original' to the
-        # file name. A new file is written with new tags with the initial file
-        # name. See exiftool man page for more details.
-        exif_original_file = _file + '_original'
-
-        # Check if the source file was processed by exiftool and an _original
-        # file was created.
-        exif_original_file_exists = False
-        if(os.path.exists(exif_original_file)):
-            exif_original_file_exists = True
-
-        if(move is True):
-            stat = os.stat(_file)
-            # Move the processed file into the destination directory
-            self._file_operation('move', _file, dest_path)
-
-            if(exif_original_file_exists is True):
-                # We can remove it as we don't need the initial file.
-                self._file_operation('remove', exif_original_file)
+        if move:
+            dest_path = self._import_path(_file, destination, metadata)
+            if dest_path is None:
+                return
+            media.set_original_name()
+            timestamps = os.stat(_file)
+            dest_path = self._place_import(_file, dest_path, checksum, 'move')
             if not constants.dry_run:
-                os.utime(dest_path, (stat.st_atime, stat.st_mtime))
-            else:
-                print(f"[DRY-RUN] Would set utime for: {dest_path}")
+                original = _file + '_original'
+                if os.path.isfile(original):
+                    self._file_operation('remove', original)
+                os.utime(dest_path, (timestamps.st_atime, timestamps.st_mtime))
         else:
-            if(exif_original_file_exists is True):
-                # Move the newly processed file with any updated tags to the
-                # destination directory
-                self._file_operation('move', _file, dest_path)
-                # Move the exif _original back to the initial source file
-                self._file_operation('move', exif_original_file, _file)
-            else:
-                self._file_operation('copy', _file, dest_path)
-
-            # Set the utime based on what the original file contained 
-            #  before we made any changes.
-            # Then set the utime on the destination file based on metadata.
-            if not constants.dry_run:
-                os.utime(_file, (stat_info_original.st_atime, stat_info_original.st_mtime))
-                self.set_utime_from_metadata(metadata, dest_path)
-            else:
-                print(f"[DRY-RUN] Would set utime for: {_file}")
-                print(f"[DRY-RUN] Would set utime from metadata for: {dest_path}")
+            dest_path = self._copy_import(
+                _file, destination, media, metadata, source_stat, checksum,
+                kwargs.get('update_metadata')
+            )
+            if dest_path is None:
+                return
 
         db = Db()
         db.add_hash(checksum, dest_path)
@@ -633,6 +597,84 @@ class FileSystem(object):
 
 
         return dest_path
+
+    def _import_path(self, source, destination, metadata):
+        directory = os.path.join(destination, self.get_folder_path(metadata))
+        path = os.path.join(directory, self.get_file_name(metadata))
+        if os.path.abspath(source) == os.path.abspath(path):
+            print('Final source and destination path should not be identical')
+            return None
+        return path
+
+    def _copy_import(self, source, destination, media, metadata, source_stat,
+                     checksum, update_metadata):
+        if constants.dry_run:
+            path = self._import_path(source, destination, metadata)
+            if path is not None:
+                if update_metadata is not None:
+                    print(f"[DRY-RUN] Would update metadata on the copy of: {source}")
+                return self._place_import(source, path, checksum, 'copy')
+            return None
+
+        # Keep the original basename and any ExifTool backup in a private
+        # directory on the destination filesystem.
+        os.makedirs(destination, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.elodie-', dir=destination) as staging:
+            staged = os.path.join(staging, os.path.basename(source))
+            self._file_operation('copy', source, staged)
+            mode = stat.S_IMODE(source_stat.st_mode)
+            os.chmod(staged, mode | stat.S_IWUSR)
+            staged_media = type(media)(staged)
+
+            if update_metadata is not None:
+                update_metadata(staged_media)
+                # Retain the source's dates for media whose EXIF lacks a date.
+                os.utime(staged, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+                staged_media.reset_cache()
+                metadata = staged_media.get_metadata()
+                metadata['directory_path'] = os.path.dirname(source)
+
+            path = self._import_path(source, destination, metadata)
+            if path is None:
+                return None
+
+            staged_media.set_original_name()
+            self.set_utime_from_metadata(metadata, staged)
+            os.chmod(staged, mode)
+            return self._place_import(staged, path, checksum, 'move')
+
+    def _place_import(self, source, path, checksum, operation):
+        """Reserve an unused name before placing the media file."""
+        if not constants.dry_run:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+
+        stem, extension = os.path.splitext(path)
+        suffix = '-' + checksum[:12]
+        candidate = path
+        attempt = 0
+        while True:
+            if constants.dry_run:
+                if not os.path.lexists(candidate):
+                    self._file_operation(operation, source, candidate)
+                    return candidate
+            else:
+                try:
+                    with open(candidate, 'xb'):
+                        pass
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        self._file_operation(operation, source, candidate)
+                    except BaseException:
+                        if os.path.lexists(source):
+                            os.unlink(candidate)
+                        raise
+                    return candidate
+
+            attempt += 1
+            numbered_suffix = suffix if attempt == 1 else f'{suffix}-{attempt}'
+            candidate = stem + numbered_suffix + extension
 
     def set_utime_from_metadata(self, metadata, file_path):
         """ Set the modification time on the file based on the file name.
